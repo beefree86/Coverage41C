@@ -36,6 +36,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -409,6 +410,47 @@ class CoverMapBuilderTest {
                         report.getWarnings());
             }
         }
+    }
+
+    @Test
+    void enclosingBlockKeepsItsExplicitEndAfterNestedRegionRepair() throws Exception {
+        String module = text("//++", "Procedure BeforeRegions()", "PrepareChange();", "EndProcedure",
+                "#Region Outer //++", "#Region Inner //++", "Function Calculation() //++", "Return 1;",
+                "EndFunction", "#EndRegion //--", "#EndRegion //--", "Procedure AfterRegions()",
+                "FinishChange();", "EndProcedure", "//--", "Procedure Vendor()", "VendorCall();", "EndProcedure");
+        ExclusionReport plainReport = new ExclusionReport();
+        Map<Integer, Integer> plain = cover(rules(EXCLUDED_WITH_MARKERS), plainReport, COMMON_MODULE, module);
+        ExclusionReport automaticReport = new ExclusionReport();
+        ExclusionRules automaticRules = rules("{'exclude':{'objects':['CommonModule.М']},"
+                + "'changeMarkers':{},'unclosedBlocks':{'enabled':true}}");
+        Map<Integer, Integer> automatic = cover(automaticRules, automaticReport, COMMON_MODULE, module);
+        Map<Integer, Integer> expected = Map.of(3, 0, 4, 0, 8, 0, 9, 0, 13, 0, 14, 0);
+        assertAll(
+                () -> assertEquals(expected, plain),
+                () -> assertEquals(expected, automatic),
+                () -> assertEquals(List.of("Module.bsl:7 → team.json → changeMarkers[0]: block is not closed, not counted"),
+                        plainReport.getWarnings()),
+                () -> assertTrue(automaticReport.getWarnings().isEmpty()),
+                () -> assertEquals(1, automaticReport.getAutomaticallyClosedBlocks().size()),
+                () -> assertEquals("method", automaticReport.getAutomaticallyClosedBlocks().get(0).getBoundary()),
+                () -> assertEquals(7, automaticReport.getAutomaticallyClosedBlocks().get(0).getBeginLine()),
+                () -> assertEquals(9, automaticReport.getAutomaticallyClosedBlocks().get(0).getEndLine()));
+    }
+
+    @Test
+    void multipleSurplusMarkersDoNotCoverTheNeighboringRegionGap() throws Exception {
+        String module = text("#Region First //++", "Procedure FirstChange() //++", "FirstCall();",
+                "EndProcedure", "Procedure ExtraChange() //++", "SecondCall();", "EndProcedure", "#EndRegion //--",
+                "Procedure Vendor()", "VendorCall();", "EndProcedure", "#Region Second //++",
+                "Procedure SecondChange()", "//--", "ThirdCall();", "EndProcedure", "Procedure ExtraSecond()",
+                "FourthCall();", "EndProcedure //--", "#EndRegion //--");
+        ExclusionReport report = new ExclusionReport();
+        assertEquals(Map.of(3, 0, 4, 0, 6, 0, 7, 0, 15, 0, 16, 0, 18, 0, 19, 0),
+                cover(rules(EXCLUDED_WITH_MARKERS), report, COMMON_MODULE, module));
+        assertEquals(List.of("Module.bsl:14 → team.json → changeMarkers[0]: end without begin",
+                "Module.bsl:19 → team.json → changeMarkers[0]: end without begin",
+                "Module.bsl:2 → team.json → changeMarkers[0]: block is not closed, not counted",
+                "Module.bsl:5 → team.json → changeMarkers[0]: block is not closed, not counted"), report.getWarnings());
     }
 
     @Test

@@ -36,7 +36,9 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.Supplier;
 
 // Blocks of code between change markers: "// ++ demo" … "// -- demo". Each marker pair is parsed on its own.
@@ -67,7 +69,7 @@ final class ChangeBlocks {
                 }
                 List<Block> regions = markedRegions(scopes, comments, marker);
                 if (!regions.isEmpty()) {
-                    pairing.repairRegions(regions, comments);
+                    pairing.repairRegions(regions, comments, marker);
                 }
             }
             blocks.addAll(pairing.blocks);
@@ -221,73 +223,149 @@ final class ChangeBlocks {
         private final List<Comment> unmatchedBegins = new ArrayList<>();
         private final List<Comment> unmatchedEnds = new ArrayList<>();
 
-        private void repairRegions(List<Block> regions, Map<Integer, Comment> comments) {
+        private void repairRegions(List<Block> regions, Map<Integer, Comment> comments,
+                                   ExclusionRules.ChangeMarker marker) {
             Set<Block> repairs = regionsToRepair(regions);
             if (repairs.isEmpty()) {
                 return;
             }
-            Set<Integer> boundaries = new HashSet<>();
-            for (Block region : repairs) {
-                boundaries.add(region.beginLine);
-                boundaries.add(region.endLine);
-            }
+            Map<Integer, Block> boundariesByLine = indexBoundaries(repairs);
+            Set<Integer> boundaries = boundariesByLine.keySet();
+            Map<Integer, Block> scopesByLine = enclosingRegions(comments.values(), boundariesByLine);
+            Map<Integer, Block> markedScopesByLine = enclosingRegions(comments.values(), indexBoundaries(regions));
+            Set<Block> matchingScopes = new LinkedHashSet<>(repairs);
             unmatchedBegins.removeIf(comment -> boundaries.contains(comment.line));
             unmatchedEnds.removeIf(comment -> boundaries.contains(comment.line));
 
-            // Keep all pairs unaffected by the repair. Detached markers retain their original roles.
             List<Block> retained = new ArrayList<>();
             for (Block block : blocks) {
                 boolean beginUsed = boundaries.contains(block.beginLine);
                 boolean endUsed = boundaries.contains(block.endLine);
-                if (!beginUsed && !endUsed) {
+                Block beginRegion = markedScopesByLine.get(block.beginLine);
+                Block endRegion = markedScopesByLine.get(block.endLine);
+                boolean crossesFromRepair = disjointRegions(scopesByLine.get(block.beginLine), endRegion);
+                boolean crossesToRepair = disjointRegions(beginRegion, scopesByLine.get(block.endLine));
+                if (!beginUsed && !endUsed && !crossesFromRepair && !crossesToRepair) {
                     retained.add(block);
-                } else if (!beginUsed) {
+                    continue;
+                }
+                // A locally paired neighbor is a separate scope for detached markers.
+                if (crossesFromRepair) {
+                    matchingScopes.add(endRegion);
+                }
+                if (crossesToRepair) {
+                    matchingScopes.add(beginRegion);
+                }
+                if (!beginUsed) {
                     unmatchedBegins.add(comments.get(block.beginLine));
-                } else if (!endUsed) {
+                }
+                if (!endUsed) {
                     unmatchedEnds.add(comments.get(block.endLine));
                 }
             }
+            if (matchingScopes.size() > repairs.size()) {
+                scopesByLine = enclosingRegions(comments.values(), indexBoundaries(matchingScopes));
+            }
+            pairRemainingMarkers(comments.values(), scopesByLine, marker, retained);
             retained.addAll(repairs);
             retained.sort(Comparator.comparingInt(Block::getEndLine));
             blocks = retained;
+        }
+
+        // Restore enclosing pairs from free markers without reclassifying overlapping patterns.
+        private void pairRemainingMarkers(Iterable<Comment> comments, Map<Integer, Block> scopesByLine,
+                                          ExclusionRules.ChangeMarker marker, List<Block> retained) {
+            Set<Comment> begins = new HashSet<>(unmatchedBegins);
+            Set<Comment> ends = new HashSet<>(unmatchedEnds);
+            unmatchedBegins.clear();
+            unmatchedEnds.clear();
+            Map<Block, Deque<Comment>> openByScope = new HashMap<>();
+            for (Comment comment : comments) {
+                Block scope = scopesByLine.get(comment.line);
+                if (begins.contains(comment)) {
+                    openByScope.computeIfAbsent(scope, key -> new ArrayDeque<>()).push(comment);
+                } else if (ends.contains(comment)) {
+                    Deque<Comment> open = openByScope.get(scope);
+                    if (open == null || open.isEmpty()) {
+                        unmatchedEnds.add(comment);
+                    } else {
+                        retained.add(new Block(marker, open.pop(), comment));
+                    }
+                }
+            }
+            openByScope.values().forEach(unmatchedBegins::addAll);
             unmatchedBegins.sort(Comparator.comparingInt(comment -> comment.line));
-            unmatchedEnds.sort(Comparator.comparingInt(comment -> comment.line));
         }
 
         private Set<Block> regionsToRepair(List<Block> regions) {
             Map<Integer, Block> pairsByLine = indexBoundaries(blocks);
             Map<Integer, Block> regionsByLine = indexBoundaries(regions);
             Deque<Block> pending = new ArrayDeque<>();
+            Set<Block> repairs = new LinkedHashSet<>();
             for (Block region : regions) {
                 Block beginPair = pairsByLine.get(region.beginLine);
                 Block endPair = pairsByLine.get(region.endLine);
                 if (beginPair == null || endPair == null
                         || (beginPair.endLine > region.endLine && regionsByLine.containsKey(beginPair.endLine))
                         || (endPair.beginLine < region.beginLine && regionsByLine.containsKey(endPair.beginLine))) {
-                    pending.addLast(region);
+                    enqueueRegion(region, repairs, pending);
                 }
             }
+            if (pending.isEmpty()) {
+                return repairs;
+            }
 
-            // A repaired boundary can detach a partner on another marked region.
-            Set<Block> repairs = new LinkedHashSet<>();
+            NavigableMap<Integer, Block> orderedPairs = new TreeMap<>(pairsByLine);
             while (!pending.isEmpty()) {
                 Block region = pending.removeFirst();
-                if (!repairs.add(region)) {
-                    continue;
-                }
                 Block beginPair = pairsByLine.get(region.beginLine);
                 if (beginPair != null) {
-                    enqueueRegion(regionsByLine, beginPair.endLine, pending);
+                    enqueueRegion(regionsByLine.get(beginPair.endLine), repairs, pending);
                 }
                 Block endPair = pairsByLine.get(region.endLine);
                 if (endPair != null) {
-                    enqueueRegion(regionsByLine, endPair.beginLine, pending);
+                    enqueueRegion(regionsByLine.get(endPair.beginLine), repairs, pending);
+                }
+
+                // A surplus marker can capture a directive of a disjoint marked region.
+                for (Map.Entry<Integer, Block> entry
+                        : orderedPairs.subMap(region.beginLine, true, region.endLine, true).entrySet()) {
+                    Block pair = entry.getValue();
+                    int partner = entry.getKey() == pair.beginLine ? pair.endLine : pair.beginLine;
+                    Block neighbor = regionsByLine.get(partner);
+                    if (disjointRegions(region, neighbor)) {
+                        enqueueRegion(neighbor, repairs, pending);
+                    }
                 }
             }
             return repairs;
         }
 
-        private static Map<Integer, Block> indexBoundaries(List<Block> blocks) {
+        private static Map<Integer, Block> enclosingRegions(Iterable<Comment> comments,
+                                                            Map<Integer, Block> boundaries) {
+            Map<Integer, Block> scopes = new HashMap<>();
+            Deque<Block> open = new ArrayDeque<>();
+            for (Comment comment : comments) {
+                Block boundary = boundaries.get(comment.line);
+                if (boundary != null && comment.line == boundary.beginLine) {
+                    open.push(boundary);
+                }
+                if (!open.isEmpty()) {
+                    scopes.put(comment.line, open.peek());
+                }
+                if (boundary != null && comment.line == boundary.endLine) {
+                    open.pop();
+                }
+            }
+            return scopes;
+        }
+
+        private static boolean disjointRegions(Block first, Block second) {
+            return first != null && second != null
+                    && (first.endLine < second.beginLine || second.endLine < first.beginLine);
+        }
+
+        private static Map<Integer, Block> indexBoundaries(Iterable<Block> blocks) {
             Map<Integer, Block> byLine = new HashMap<>();
             for (Block block : blocks) {
                 byLine.put(block.beginLine, block);
@@ -296,9 +374,8 @@ final class ChangeBlocks {
             return byLine;
         }
 
-        private static void enqueueRegion(Map<Integer, Block> regionsByLine, int line, Deque<Block> pending) {
-            Block region = regionsByLine.get(line);
-            if (region != null) {
+        private static void enqueueRegion(Block region, Set<Block> repairs, Deque<Block> pending) {
+            if (region != null && repairs.add(region)) {
                 pending.addLast(region);
             }
         }

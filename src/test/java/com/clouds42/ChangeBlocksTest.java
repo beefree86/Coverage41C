@@ -570,6 +570,51 @@ class ChangeBlocksTest {
         assertTrue(blocks.getWarnings().isEmpty());
     }
 
+    @Test
+    void repairingOneRegionKeepsAnOrdinaryBlockEndingAfterIt() throws Exception {
+        ChangeBlocks blocks = parse(TEAM, "#Region R // ++ team", "// ++ team", "// ++ team",
+                "#EndRegion // -- team", "TeamAfter();", "// -- team");
+
+        assertTrue(blocks.covers(5));
+        List<ChangeBlocks.Block> matched = blocks.bySource().get("team.json → changeMarkers[0]");
+        assertEquals(2, matched.size());
+        assertEquals(2, matched.get(1).getBeginLine());
+        assertEquals(6, matched.get(1).getEndLine());
+        assertEquals(List.of("Module.bsl:3 → team.json → changeMarkers[0]: block is not closed, not counted"),
+                blocks.getWarnings());
+    }
+
+    @Test
+    void repairingOneRegionDoesNotLeaveACrossingPairToItsMarkedNeighbor() throws Exception {
+        ChangeBlocks blocks = parse(TEAM, "#Region First // ++ team", "// ++ team", "// ++ team",
+                "#EndRegion // -- team", "Vendor();", "#Region Second // ++ team", "// -- team", "Team();",
+                "#EndRegion // -- team");
+
+        assertFalse(blocks.covers(5));
+        assertTrue(blocks.covers(8));
+        assertEquals(List.of("Module.bsl:7 → team.json → changeMarkers[0]: end without begin",
+                "Module.bsl:2 → team.json → changeMarkers[0]: block is not closed, not counted",
+                "Module.bsl:3 → team.json → changeMarkers[0]: block is not closed, not counted"), blocks.getWarnings());
+    }
+
+    @Test
+    void detachingACrossingPairPreservesClosedFragmentsInTheNeighboringRegion() throws Exception {
+        ChangeBlocks blocks = parse(TEAM, "#Region First // ++ team", "// ++ team", "// ++ team",
+                "#EndRegion // -- team", "VendorGap();", "#Region Second // ++ team", "TeamFirst();",
+                "// -- team", "// -- team", "VendorInside();", "// ++ team", "TeamSecond();", "#EndRegion // -- team");
+
+        assertFalse(blocks.covers(10));
+        assertFalse(blocks.covers(5));
+        assertTrue(blocks.covers(7));
+        assertTrue(blocks.covers(12));
+        List<ChangeBlocks.Block> matched = blocks.bySource().get("team.json → changeMarkers[0]");
+        assertEquals(List.of(1, 6, 11), matched.stream().map(ChangeBlocks.Block::getBeginLine).collect(Collectors.toList()));
+        assertEquals(List.of(4, 8, 13), matched.stream().map(ChangeBlocks.Block::getEndLine).collect(Collectors.toList()));
+        assertEquals(List.of("Module.bsl:9 → team.json → changeMarkers[0]: end without begin",
+                "Module.bsl:2 → team.json → changeMarkers[0]: block is not closed, not counted",
+                "Module.bsl:3 → team.json → changeMarkers[0]: block is not closed, not counted"), blocks.getWarnings());
+    }
+
     private ChangeBlocks parse(String json, String... lines) throws IOException {
         BSLTokenizer tokenizer = new BSLTokenizer(String.join("\n", lines));
         return parseWith(json, tokenizer::getTokens, tokenizer::getAst, lines);
