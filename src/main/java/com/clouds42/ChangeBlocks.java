@@ -28,9 +28,10 @@ import org.antlr.v4.runtime.tree.ParseTree;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
-import java.util.Iterator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -56,22 +57,24 @@ final class ChangeBlocks {
         List<Block> blocks = new ArrayList<>();
         List<String> warnings = new ArrayList<>();
         List<CoverageMarkers.BlockRange> scopes = null;
-        List<Comment> comments = markerComments(lines, markers, tokens);
+        Map<Integer, Comment> comments = markerComments(lines, markers, tokens);
         for (ExclusionRules.ChangeMarker marker : markers) {
-            Deque<Comment> open = new ArrayDeque<>();
-            for (Comment comment : comments) {
-                // The end is checked first, so one pattern in begin and end opens and closes blocks in turn.
-                if (!open.isEmpty() && marker.isEnd(comment.text)) {
-                    blocks.add(new Block(marker, open.pop(), comment));
-                } else if (marker.isBegin(comment.text)) {
-                    open.push(comment);
-                } else if (marker.isEnd(comment.text)) {
-                    warnings.add(modulePath + ":" + comment.line + " → " + marker.getSource() + ": end without begin");
+            Pairing pairing = pairMarkers(comments.values(), marker);
+            if (pairing.hasUnmatched() && comments.values().stream()
+                    .anyMatch(comment -> comment.regionEnd && marker.isEnd(comment.text))) {
+                if (scopes == null) {
+                    scopes = CoverageMarkers.blockRanges(astSupplier.get());
+                }
+                List<Block> regions = pairRegionMarkers(scopes, comments, marker, pairing.unmatchedLines());
+                if (!regions.isEmpty()) {
+                    pairing.repairRegions(regions, comments);
                 }
             }
-            Iterator<Comment> unclosed = open.descendingIterator();
-            while (unclosed.hasNext()) {
-                Comment beginComment = unclosed.next();
+            blocks.addAll(pairing.blocks);
+            for (Comment end : pairing.unmatchedEnds) {
+                warnings.add(modulePath + ":" + end.line + " → " + marker.getSource() + ": end without begin");
+            }
+            for (Comment beginComment : pairing.unmatchedBegins) {
                 int begin = beginComment.line;
                 if (marker.closesUnclosed()) {
                     if (scopes == null) {
@@ -104,11 +107,49 @@ final class ChangeBlocks {
         return new ChangeBlocks(blocks, warnings);
     }
 
+    private static Pairing pairMarkers(Iterable<Comment> comments, ExclusionRules.ChangeMarker marker) {
+        Pairing pairing = new Pairing();
+        Deque<Comment> open = new ArrayDeque<>();
+        for (Comment comment : comments) {
+            // The end is checked first, so one pattern in begin and end opens and closes blocks in turn.
+            if (!open.isEmpty() && marker.isEnd(comment.text)) {
+                pairing.blocks.add(new Block(marker, open.pop(), comment));
+            } else if (marker.isBegin(comment.text)) {
+                open.push(comment);
+            } else if (marker.isEnd(comment.text)) {
+                pairing.unmatchedEnds.add(comment);
+            }
+        }
+        open.descendingIterator().forEachRemaining(pairing.unmatchedBegins::add);
+        return pairing;
+    }
+
+    // Repair a region with an unmatched marker and unambiguous begin/end roles.
+    private static List<Block> pairRegionMarkers(List<CoverageMarkers.BlockRange> scopes,
+                                                  Map<Integer, Comment> comments,
+                                                  ExclusionRules.ChangeMarker marker, Set<Integer> unmatchedLines) {
+        List<Block> regions = new ArrayList<>();
+        for (CoverageMarkers.BlockRange scope : scopes) {
+            if (!scope.kind.equals("region")
+                    || !(unmatchedLines.contains(scope.begin) || unmatchedLines.contains(scope.end))) {
+                continue;
+            }
+            Comment begin = comments.get(scope.begin);
+            Comment end = comments.get(scope.end);
+            if (begin != null && end != null && end.regionEnd
+                    && marker.isBegin(begin.text) && !marker.isEnd(begin.text)
+                    && marker.isEnd(end.text) && !marker.isBegin(end.text)) {
+                regions.add(new Block(marker, begin, end));
+            }
+        }
+        return regions;
+    }
+
     // Line comments that may be markers, in line order. A cheap text check comes first: the lexer runs only
     // for a module with a marker-like "//" somewhere, and a "//" inside a string literal is not a comment.
-    private static List<Comment> markerComments(String[] lines, List<ExclusionRules.ChangeMarker> markers,
+    private static Map<Integer, Comment> markerComments(String[] lines, List<ExclusionRules.ChangeMarker> markers,
                                                 Supplier<List<Token>> tokensSupplier) {
-        List<Comment> comments = new ArrayList<>();
+        Map<Integer, Comment> comments = new LinkedHashMap<>();
         List<Token> tokens = null;
         Map<Integer, Token> lineComments = null;
         for (int index = 0; index < lines.length; index++) {
@@ -129,8 +170,9 @@ final class ChangeBlocks {
                 while (code != null && code.getType() == BSLLexer.SEMICOLON) {
                     code = CoverageMarkers.previousCodeTokenOnLine(tokens, code);
                 }
-                comments.add(new Comment(index + 1, token.getText(), inline,
-                        code == null ? -1 : code.getTokenIndex()));
+                boolean regionEnd = code != null && code.getType() == BSLLexer.PREPROC_END_REGION;
+                comments.put(index + 1, new Comment(index + 1, token.getText(), inline,
+                        code == null ? -1 : code.getTokenIndex(), regionEnd));
             }
         }
         return comments;
@@ -177,18 +219,66 @@ final class ChangeBlocks {
         return Collections.unmodifiableList(warnings);
     }
 
+    private static final class Pairing {
+        private List<Block> blocks = new ArrayList<>();
+        private final List<Comment> unmatchedBegins = new ArrayList<>();
+        private final List<Comment> unmatchedEnds = new ArrayList<>();
+
+        private boolean hasUnmatched() {
+            return !unmatchedBegins.isEmpty() || !unmatchedEnds.isEmpty();
+        }
+
+        private Set<Integer> unmatchedLines() {
+            Set<Integer> lines = new HashSet<>();
+            unmatchedBegins.forEach(comment -> lines.add(comment.line));
+            unmatchedEnds.forEach(comment -> lines.add(comment.line));
+            return lines;
+        }
+
+        private void repairRegions(List<Block> regions, Map<Integer, Comment> comments) {
+            Set<Integer> boundaries = new HashSet<>();
+            for (Block region : regions) {
+                boundaries.add(region.beginLine);
+                boundaries.add(region.endLine);
+            }
+            unmatchedBegins.removeIf(comment -> boundaries.contains(comment.line));
+            unmatchedEnds.removeIf(comment -> boundaries.contains(comment.line));
+
+            // Keep all pairs unaffected by the repair. Detached markers retain their original roles.
+            List<Block> retained = new ArrayList<>();
+            for (Block block : blocks) {
+                boolean beginUsed = boundaries.contains(block.beginLine);
+                boolean endUsed = boundaries.contains(block.endLine);
+                if (!beginUsed && !endUsed) {
+                    retained.add(block);
+                } else if (!beginUsed) {
+                    unmatchedBegins.add(comments.get(block.beginLine));
+                } else if (!endUsed) {
+                    unmatchedEnds.add(comments.get(block.endLine));
+                }
+            }
+            retained.addAll(regions);
+            retained.sort(Comparator.comparingInt(Block::getEndLine));
+            blocks = retained;
+            unmatchedBegins.sort(Comparator.comparingInt(comment -> comment.line));
+            unmatchedEnds.sort(Comparator.comparingInt(comment -> comment.line));
+        }
+    }
+
     private static final class Comment {
         private final int line;
         private final String text;
         // The comment follows code on the same line.
         private final boolean inline;
         private final int precedingCodeToken;
+        private final boolean regionEnd;
 
-        private Comment(int line, String text, boolean inline, int precedingCodeToken) {
+        private Comment(int line, String text, boolean inline, int precedingCodeToken, boolean regionEnd) {
             this.line = line;
             this.text = text;
             this.inline = inline;
             this.precedingCodeToken = precedingCodeToken;
+            this.regionEnd = regionEnd;
         }
     }
 

@@ -46,6 +46,8 @@ class ChangeBlocksTest {
 
     private static final String DEFAULT = "{'changeMarkers':{}}";
     private static final String DEMO = "{'changeMarkers':{'begin':'^\\\\s*//\\\\s*\\\\+\\\\+\\\\s*тест(?![\\\\p{L}\\\\p{N}_])','end':'^\\\\s*//\\\\s*--\\\\s*тест(?![\\\\p{L}\\\\p{N}_])'}}";
+    private static final String TEAM = "{'changeMarkers':{'begin':'^\\\\s*//\\\\s*\\\\+\\\\+\\\\s*team(?![\\\\p{L}\\\\p{N}_])','end':'^\\\\s*//\\\\s*--\\\\s*team(?![\\\\p{L}\\\\p{N}_])'}}";
+    private static final String TOGGLE = "{'changeMarkers':{'begin':'^// TEAM','end':'^// TEAM'}}";
 
     @TempDir
     Path tempDir;
@@ -460,6 +462,82 @@ class ChangeBlocksTest {
         }, lines);
         assertEquals(1, requests.get());
         assertEquals(2, blocks.bySource().values().iterator().next().size());
+    }
+
+    @Test
+    void regionEndMarkerClosesItsRegionWithAnUnclosedFunctionMarkerInside() throws Exception {
+        ChangeBlocks blocks = parse(TEAM, "#Область Внешняя",
+                "#Область Доработки // ++ team",
+                "Процедура А()", "\tПервыйВызов();", "КонецПроцедуры",
+                "Функция Б() // ++ team", "\tВозврат 1;", "КонецФункции",
+                "#КонецОбласти // -- team", "Процедура В()", "\tТиповойВызов();", "КонецПроцедуры",
+                "#КонецОбласти");
+
+        assertTrue(blocks.covers(4));
+        assertTrue(blocks.covers(7));
+        assertFalse(blocks.covers(11));
+        List<ChangeBlocks.Block> regionBlocks = blocks.bySource().get("team.json → changeMarkers[0]");
+        assertEquals(1, regionBlocks.size());
+        assertEquals(2, regionBlocks.get(0).getBeginLine());
+        assertEquals(9, regionBlocks.get(0).getEndLine());
+        assertEquals(List.of("Module.bsl:6 → team.json → changeMarkers[0]: block is not closed, not counted"),
+                blocks.getWarnings());
+    }
+
+    @Test
+    void innerEndMarkerDoesNotCloseAnExplicitlyMarkedRegion() throws Exception {
+        ChangeBlocks blocks = parse(TEAM, "#Region Marked // ++ team", "Procedure A()",
+                "\t// -- team", "\tCall();", "EndProcedure", "#EndRegion // -- team", "Other();");
+
+        assertTrue(blocks.covers(4));
+        assertFalse(blocks.covers(7));
+        assertEquals(List.of("Module.bsl:3 → team.json → changeMarkers[0]: end without begin"), blocks.getWarnings());
+    }
+
+    @Test
+    void regionDirectivesPreserveTwoAlreadyClosedBlocks() throws Exception {
+        ChangeBlocks blocks = parse(TEAM, "#Region Mixed // ++ team", "TeamFirst();", "// -- team",
+                "Vendor();", "// ++ team", "TeamSecond();", "#EndRegion // -- team");
+
+        assertTrue(blocks.covers(2));
+        assertFalse(blocks.covers(4));
+        assertTrue(blocks.covers(6));
+        assertEquals(2, blocks.bySource().get("team.json → changeMarkers[0]").size());
+        assertTrue(blocks.getWarnings().isEmpty());
+    }
+
+    @Test
+    void identicalPatternsAlternateOnRegionDirectives() throws Exception {
+        ChangeBlocks blocks = parse(TOGGLE, "// TEAM", "Before();", "#Region Mixed // TEAM",
+                "Vendor();", "#EndRegion // TEAM", "After();", "// TEAM");
+
+        assertTrue(blocks.covers(2));
+        assertFalse(blocks.covers(4));
+        assertTrue(blocks.covers(6));
+        assertTrue(blocks.getWarnings().isEmpty());
+    }
+
+    @Test
+    void identicalPatternsLeaveTheLastRegionMarkerUnpaired() throws Exception {
+        ChangeBlocks blocks = parse(TOGGLE, "// TEAM", "Before();", "#Region Mixed // TEAM", "Vendor();",
+                "#EndRegion // TEAM", "After();");
+
+        assertTrue(blocks.covers(2));
+        assertFalse(blocks.covers(4));
+        assertFalse(blocks.covers(6));
+        assertEquals(List.of("Module.bsl:5 → team.json → changeMarkers[0]: block is not closed, not counted"),
+                blocks.getWarnings());
+    }
+
+    @Test
+    void repairingRegionKeepsAnAlreadyClosedBlockOutsideIt() throws Exception {
+        String config = "{'changeMarkers':{'begin':'^// (?:[+][+]|TEAM)$','end':'^// (?:--|TEAM)$'}}";
+        ChangeBlocks blocks = parse(config, "#Region Marked // ++", "// TEAM", "#EndRegion // --",
+                "// TEAM", "TeamOutside();", "// --");
+
+        assertTrue(blocks.covers(5));
+        assertEquals(2, blocks.bySource().get("team.json → changeMarkers[0]").size());
+        assertEquals(List.of("Module.bsl:2 → team.json → changeMarkers[0]: end without begin"), blocks.getWarnings());
     }
 
     private ChangeBlocks parse(String json, String... lines) throws IOException {
