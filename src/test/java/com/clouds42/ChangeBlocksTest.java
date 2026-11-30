@@ -540,6 +540,36 @@ class ChangeBlocksTest {
         assertEquals(List.of("Module.bsl:2 → team.json → changeMarkers[0]: end without begin"), blocks.getWarnings());
     }
 
+    @Test
+    void repairingInnerRegionClosesTheDetachedOuterBoundary() throws Exception {
+        ChangeBlocks blocks = parse(TEAM, "#Region Outer // ++ team", "#Region Inner // ++ team",
+                "// -- team", "#EndRegion // -- team", "// ++ team", "Team();", "#EndRegion // -- team");
+
+        List<ChangeBlocks.Block> matched = blocks.bySource().get("team.json → changeMarkers[0]");
+        assertEquals(2, matched.size());
+        assertEquals(2, matched.get(0).getBeginLine());
+        assertEquals(4, matched.get(0).getEndLine());
+        assertEquals(1, matched.get(1).getBeginLine());
+        assertEquals(7, matched.get(1).getEndLine());
+        assertEquals(List.of("Module.bsl:3 → team.json → changeMarkers[0]: end without begin",
+                "Module.bsl:5 → team.json → changeMarkers[0]: block is not closed, not counted"), blocks.getWarnings());
+    }
+
+    @Test
+    void regionEndKeepsAnOrdinaryBlockStartingBeforeTheRegion() throws Exception {
+        ChangeBlocks blocks = parse(TEAM, "// ++ team", "TeamOutside();", "#Region R // ++ team",
+                "First();", "// -- team", "Second();", "#EndRegion // -- team");
+
+        assertTrue(blocks.covers(2));
+        assertTrue(blocks.covers(4));
+        assertTrue(blocks.covers(6));
+        List<ChangeBlocks.Block> matched = blocks.bySource().get("team.json → changeMarkers[0]");
+        assertEquals(2, matched.size());
+        assertEquals(1, matched.get(1).getBeginLine());
+        assertEquals(7, matched.get(1).getEndLine());
+        assertTrue(blocks.getWarnings().isEmpty());
+    }
+
     private ChangeBlocks parse(String json, String... lines) throws IOException {
         BSLTokenizer tokenizer = new BSLTokenizer(String.join("\n", lines));
         return parseWith(json, tokenizer::getTokens, tokenizer::getAst, lines);

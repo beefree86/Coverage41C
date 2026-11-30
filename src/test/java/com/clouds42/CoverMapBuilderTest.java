@@ -376,6 +376,42 @@ class CoverMapBuilderTest {
     }
 
     @Test
+    void neighboringMarkedRegionsDoNotIncludeTheMethodBetweenThem() throws Exception {
+        String module = text("#Region First //++", "Procedure FirstChange() //++", "FirstCall();",
+                "EndProcedure", "#EndRegion //--", "Procedure Vendor()", "VendorCall();", "EndProcedure",
+                "#Region Second //++", "Procedure SecondChange()", "//--", "SecondCall();",
+                "EndProcedure", "#EndRegion //--");
+        ExclusionReport report = new ExclusionReport();
+        assertEquals(Map.of(3, 0, 4, 0, 12, 0, 13, 0),
+                cover(rules(EXCLUDED_WITH_MARKERS), report, COMMON_MODULE, module));
+        assertEquals(List.of("Module.bsl:11 → team.json → changeMarkers[0]: end without begin",
+                "Module.bsl:2 → team.json → changeMarkers[0]: block is not closed, not counted"), report.getWarnings());
+    }
+
+    @Test
+    void nestedMarkedRegionsAttributeTheUnclosedFunctionCorrectly() throws Exception {
+        String module = text("#Region Outer //++", "#Region Inner //++", "Procedure FirstChange()",
+                "FirstCall();", "EndProcedure", "Function Calculation() //++", "Return 1;", "EndFunction",
+                "#EndRegion //--", "#EndRegion //--");
+        for (boolean automatic : List.of(false, true)) {
+            ExclusionReport report = new ExclusionReport();
+            ExclusionRules rules = rules("{'exclude':{'objects':['CommonModule.М']},'changeMarkers':{},"
+                    + "'unclosedBlocks':{'enabled':" + automatic + "}}");
+            assertEquals(Map.of(4, 0, 5, 0, 7, 0, 8, 0), cover(rules, report, COMMON_MODULE, module));
+            if (automatic) {
+                assertTrue(report.getWarnings().isEmpty());
+                assertEquals(1, report.getAutomaticallyClosedBlocks().size());
+                assertEquals("method", report.getAutomaticallyClosedBlocks().get(0).getBoundary());
+                assertEquals(6, report.getAutomaticallyClosedBlocks().get(0).getBeginLine());
+                assertEquals(8, report.getAutomaticallyClosedBlocks().get(0).getEndLine());
+            } else {
+                assertEquals(List.of("Module.bsl:6 → team.json → changeMarkers[0]: block is not closed, not counted"),
+                        report.getWarnings());
+            }
+        }
+    }
+
+    @Test
     void lineRuleStillAppliesInsideChangeBlock() throws Exception {
         ExclusionRules rules = rules("{'exclude':{'objects':['CommonModule.М'],'lines':['^\\\\s*ВызватьИсключение']},"
                 + "'changeMarkers':{}}");

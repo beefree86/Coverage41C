@@ -60,12 +60,12 @@ final class ChangeBlocks {
         Map<Integer, Comment> comments = markerComments(lines, markers, tokens);
         for (ExclusionRules.ChangeMarker marker : markers) {
             Pairing pairing = pairMarkers(comments.values(), marker);
-            if (pairing.hasUnmatched() && comments.values().stream()
-                    .anyMatch(comment -> comment.regionEnd && marker.isEnd(comment.text))) {
+            if (comments.values().stream().anyMatch(comment -> comment.regionEnd
+                    && marker.isEnd(comment.text) && !marker.isBegin(comment.text))) {
                 if (scopes == null) {
                     scopes = CoverageMarkers.blockRanges(astSupplier.get());
                 }
-                List<Block> regions = pairRegionMarkers(scopes, comments, marker, pairing.unmatchedLines());
+                List<Block> regions = markedRegions(scopes, comments, marker);
                 if (!regions.isEmpty()) {
                     pairing.repairRegions(regions, comments);
                 }
@@ -124,14 +124,11 @@ final class ChangeBlocks {
         return pairing;
     }
 
-    // Repair a region with an unmatched marker and unambiguous begin/end roles.
-    private static List<Block> pairRegionMarkers(List<CoverageMarkers.BlockRange> scopes,
-                                                  Map<Integer, Comment> comments,
-                                                  ExclusionRules.ChangeMarker marker, Set<Integer> unmatchedLines) {
+    private static List<Block> markedRegions(List<CoverageMarkers.BlockRange> scopes, Map<Integer, Comment> comments,
+                                             ExclusionRules.ChangeMarker marker) {
         List<Block> regions = new ArrayList<>();
         for (CoverageMarkers.BlockRange scope : scopes) {
-            if (!scope.kind.equals("region")
-                    || !(unmatchedLines.contains(scope.begin) || unmatchedLines.contains(scope.end))) {
+            if (!scope.kind.equals("region")) {
                 continue;
             }
             Comment begin = comments.get(scope.begin);
@@ -224,20 +221,13 @@ final class ChangeBlocks {
         private final List<Comment> unmatchedBegins = new ArrayList<>();
         private final List<Comment> unmatchedEnds = new ArrayList<>();
 
-        private boolean hasUnmatched() {
-            return !unmatchedBegins.isEmpty() || !unmatchedEnds.isEmpty();
-        }
-
-        private Set<Integer> unmatchedLines() {
-            Set<Integer> lines = new HashSet<>();
-            unmatchedBegins.forEach(comment -> lines.add(comment.line));
-            unmatchedEnds.forEach(comment -> lines.add(comment.line));
-            return lines;
-        }
-
         private void repairRegions(List<Block> regions, Map<Integer, Comment> comments) {
+            Set<Block> repairs = regionsToRepair(regions);
+            if (repairs.isEmpty()) {
+                return;
+            }
             Set<Integer> boundaries = new HashSet<>();
-            for (Block region : regions) {
+            for (Block region : repairs) {
                 boundaries.add(region.beginLine);
                 boundaries.add(region.endLine);
             }
@@ -257,11 +247,60 @@ final class ChangeBlocks {
                     unmatchedEnds.add(comments.get(block.endLine));
                 }
             }
-            retained.addAll(regions);
+            retained.addAll(repairs);
             retained.sort(Comparator.comparingInt(Block::getEndLine));
             blocks = retained;
             unmatchedBegins.sort(Comparator.comparingInt(comment -> comment.line));
             unmatchedEnds.sort(Comparator.comparingInt(comment -> comment.line));
+        }
+
+        private Set<Block> regionsToRepair(List<Block> regions) {
+            Map<Integer, Block> pairsByLine = indexBoundaries(blocks);
+            Map<Integer, Block> regionsByLine = indexBoundaries(regions);
+            Deque<Block> pending = new ArrayDeque<>();
+            for (Block region : regions) {
+                Block beginPair = pairsByLine.get(region.beginLine);
+                Block endPair = pairsByLine.get(region.endLine);
+                if (beginPair == null || endPair == null
+                        || (beginPair.endLine > region.endLine && regionsByLine.containsKey(beginPair.endLine))
+                        || (endPair.beginLine < region.beginLine && regionsByLine.containsKey(endPair.beginLine))) {
+                    pending.addLast(region);
+                }
+            }
+
+            // A repaired boundary can detach a partner on another marked region.
+            Set<Block> repairs = new LinkedHashSet<>();
+            while (!pending.isEmpty()) {
+                Block region = pending.removeFirst();
+                if (!repairs.add(region)) {
+                    continue;
+                }
+                Block beginPair = pairsByLine.get(region.beginLine);
+                if (beginPair != null) {
+                    enqueueRegion(regionsByLine, beginPair.endLine, pending);
+                }
+                Block endPair = pairsByLine.get(region.endLine);
+                if (endPair != null) {
+                    enqueueRegion(regionsByLine, endPair.beginLine, pending);
+                }
+            }
+            return repairs;
+        }
+
+        private static Map<Integer, Block> indexBoundaries(List<Block> blocks) {
+            Map<Integer, Block> byLine = new HashMap<>();
+            for (Block block : blocks) {
+                byLine.put(block.beginLine, block);
+                byLine.put(block.endLine, block);
+            }
+            return byLine;
+        }
+
+        private static void enqueueRegion(Map<Integer, Block> regionsByLine, int line, Deque<Block> pending) {
+            Block region = regionsByLine.get(line);
+            if (region != null) {
+                pending.addLast(region);
+            }
         }
     }
 
