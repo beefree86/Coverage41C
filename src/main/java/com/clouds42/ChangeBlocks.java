@@ -69,7 +69,7 @@ final class ChangeBlocks {
                 }
                 List<Block> regions = markedRegions(scopes, comments, marker);
                 if (!regions.isEmpty()) {
-                    pairing.repairRegions(regions, comments, marker);
+                    pairing.repairRegions(regions, comments, marker, scopes);
                 }
             }
             blocks.addAll(pairing.blocks);
@@ -224,23 +224,35 @@ final class ChangeBlocks {
         private final List<Comment> unmatchedEnds = new ArrayList<>();
 
         private void repairRegions(List<Block> regions, Map<Integer, Comment> comments,
-                                   ExclusionRules.ChangeMarker marker) {
-            Set<Block> repairs = regionsToRepair(regions);
-            if (repairs.isEmpty()) {
-                return;
-            }
-            Map<Integer, Block> boundariesByLine = indexBoundaries(repairs);
-            Set<Integer> boundaries = boundariesByLine.keySet();
-            Map<Integer, Block> scopesByLine = enclosingRegions(comments.values(), boundariesByLine);
+                                   ExclusionRules.ChangeMarker marker, List<CoverageMarkers.BlockRange> scopes) {
+            Map<Integer, Block> pairsByLine = indexBoundaries(blocks);
             Map<Integer, Block> markedScopesByLine = enclosingRegions(comments.values(), indexBoundaries(regions));
+            List<Block> enclosingBlocks = new ArrayList<>();
+            Set<Block> repairs = regionsToRepair(regions, pairsByLine, markedScopesByLine,
+                    scopes, comments, enclosingBlocks);
             Set<Block> matchingScopes = new LinkedHashSet<>(repairs);
-            unmatchedBegins.removeIf(comment -> boundaries.contains(comment.line));
-            unmatchedEnds.removeIf(comment -> boundaries.contains(comment.line));
+            if (!repairs.isEmpty()) {
+                restoreRegionBoundaries(repairs, enclosingBlocks, matchingScopes, comments, markedScopesByLine, marker);
+            }
+        }
+
+        private void restoreRegionBoundaries(Set<Block> repairs, List<Block> enclosingBlocks, Set<Block> matchingScopes,
+                                             Map<Integer, Comment> comments, Map<Integer, Block> markedScopesByLine,
+                                             ExclusionRules.ChangeMarker marker) {
+            Map<Integer, Block> boundariesByLine = indexBoundaries(repairs);
+            Set<Integer> usedLines = new HashSet<>(boundariesByLine.keySet());
+            for (Block block : enclosingBlocks) {
+                usedLines.add(block.beginLine);
+                usedLines.add(block.endLine);
+            }
+            Map<Integer, Block> scopesByLine = enclosingRegions(comments.values(), boundariesByLine);
+            unmatchedBegins.removeIf(comment -> usedLines.contains(comment.line));
+            unmatchedEnds.removeIf(comment -> usedLines.contains(comment.line));
 
             List<Block> retained = new ArrayList<>();
             for (Block block : blocks) {
-                boolean beginUsed = boundaries.contains(block.beginLine);
-                boolean endUsed = boundaries.contains(block.endLine);
+                boolean beginUsed = usedLines.contains(block.beginLine);
+                boolean endUsed = usedLines.contains(block.endLine);
                 Block beginRegion = markedScopesByLine.get(block.beginLine);
                 Block endRegion = markedScopesByLine.get(block.endLine);
                 boolean crossesFromRepair = disjointRegions(scopesByLine.get(block.beginLine), endRegion);
@@ -268,6 +280,7 @@ final class ChangeBlocks {
             }
             pairRemainingMarkers(comments.values(), scopesByLine, marker, retained);
             retained.addAll(repairs);
+            retained.addAll(enclosingBlocks);
             retained.sort(Comparator.comparingInt(Block::getEndLine));
             blocks = retained;
         }
@@ -297,17 +310,48 @@ final class ChangeBlocks {
             unmatchedBegins.sort(Comparator.comparingInt(comment -> comment.line));
         }
 
-        private Set<Block> regionsToRepair(List<Block> regions) {
-            Map<Integer, Block> pairsByLine = indexBoundaries(blocks);
+        private Set<Block> regionsToRepair(List<Block> regions, Map<Integer, Block> pairsByLine,
+                                           Map<Integer, Block> markedScopesByLine,
+                                           List<CoverageMarkers.BlockRange> scopes, Map<Integer, Comment> comments,
+                                           List<Block> enclosingBlocks) {
             Map<Integer, Block> regionsByLine = indexBoundaries(regions);
+            NavigableMap<Integer, CoverageMarkers.BlockRange> methodsByLine = new TreeMap<>();
+            if (!unmatchedBegins.isEmpty()) {
+                for (CoverageMarkers.BlockRange scope : scopes) {
+                    if (scope.kind.equals("method")) {
+                        methodsByLine.put(scope.begin, scope);
+                    }
+                }
+            }
+            Map<Block, NavigableMap<Integer, Comment>> enclosingBeginsByScope = new HashMap<>();
+            for (Comment begin : unmatchedBegins) {
+                if (!begin.inline && methodAt(methodsByLine, begin.line) == null) {
+                    enclosingBeginsByScope.computeIfAbsent(markedScopesByLine.get(begin.line), key -> new TreeMap<>())
+                            .put(begin.line, begin);
+                }
+            }
             Deque<Block> pending = new ArrayDeque<>();
             Set<Block> repairs = new LinkedHashSet<>();
+            List<Block> regionsWithEnclosingEnd = new ArrayList<>();
             for (Block region : regions) {
                 Block beginPair = pairsByLine.get(region.beginLine);
                 Block endPair = pairsByLine.get(region.endLine);
                 if (beginPair == null || endPair == null
                         || (beginPair.endLine > region.endLine && regionsByLine.containsKey(beginPair.endLine))
                         || (endPair.beginLine < region.beginLine && regionsByLine.containsKey(endPair.beginLine))) {
+                    enqueueRegion(region, repairs, pending);
+                } else if (!beginPair.endInline && beginPair.endLine > region.endLine) {
+                    regionsWithEnclosingEnd.add(region);
+                }
+            }
+            // Close the innermost ordinary pair first, as in the initial stack-based matching.
+            regionsWithEnclosingEnd.sort(Comparator.comparingInt(region -> pairsByLine.get(region.beginLine).endLine));
+            for (Block region : regionsWithEnclosingEnd) {
+                Block enclosing = reserveEnclosingBlock(region, pairsByLine.get(region.beginLine),
+                        pairsByLine.get(region.endLine), comments, markedScopesByLine,
+                        enclosingBeginsByScope, methodsByLine);
+                if (enclosing != null) {
+                    enclosingBlocks.add(enclosing);
                     enqueueRegion(region, repairs, pending);
                 }
             }
@@ -339,6 +383,41 @@ final class ChangeBlocks {
                 }
             }
             return repairs;
+        }
+
+        private static Block reserveEnclosingBlock(Block region, Block beginPair, Block endPair,
+                                                     Map<Integer, Comment> comments, Map<Integer, Block> markedScopesByLine,
+                                                     Map<Block, NavigableMap<Integer, Comment>> enclosingBeginsByScope,
+                                                     NavigableMap<Integer, CoverageMarkers.BlockRange> methods) {
+            Comment innerBegin = comments.get(endPair.beginLine);
+            if (!innerBegin.inline || innerBegin.line <= region.beginLine) {
+                return null;
+            }
+            // A marker on a method declaration can capture the region end and leave the outer start unmatched.
+            CoverageMarkers.BlockRange method = methodAt(methods, innerBegin.line);
+            if (method == null || method.begin <= region.beginLine || method.end >= region.endLine
+                    || innerBegin.precedingCodeToken > method.headerEndToken
+                    || methodAt(methods, beginPair.endLine) != null) {
+                return null;
+            }
+            Block outsideScope = markedScopesByLine.get(beginPair.endLine);
+            if (outsideScope != null && outsideScope.beginLine >= region.beginLine) {
+                return null;
+            }
+            NavigableMap<Integer, Comment> unmatched = enclosingBeginsByScope.get(outsideScope);
+            Map.Entry<Integer, Comment> begin = unmatched == null ? null : unmatched.lowerEntry(region.beginLine);
+            if (begin == null) {
+                return null;
+            }
+            // Reserve the exterior pair so a free marker from an earlier method cannot capture its end.
+            unmatched.remove(begin.getKey());
+            return new Block(region.marker, begin.getValue(), comments.get(beginPair.endLine));
+        }
+
+        private static CoverageMarkers.BlockRange methodAt(NavigableMap<Integer, CoverageMarkers.BlockRange> methods,
+                                                            int line) {
+            Map.Entry<Integer, CoverageMarkers.BlockRange> method = methods.floorEntry(line);
+            return method != null && line <= method.getValue().end ? method.getValue() : null;
         }
 
         private static Map<Integer, Block> enclosingRegions(Iterable<Comment> comments,

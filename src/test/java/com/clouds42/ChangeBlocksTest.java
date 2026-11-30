@@ -615,6 +615,86 @@ class ChangeBlocksTest {
                 "Module.bsl:3 → team.json → changeMarkers[0]: block is not closed, not counted"), blocks.getWarnings());
     }
 
+    @Test
+    void enclosingBlockKeepsItsEndWithAnUnclosedMethodBeforeTheRegion() throws Exception {
+        String[] module = {
+                "// ++ team", "Процедура Подготовить() // ++ team", "\tНашВызов();", "КонецПроцедуры",
+                "#Область Доработки // ++ team",
+                "Функция Расчет(Параметр) // ++ team", "\tВозврат Параметр;", "КонецФункции",
+                "#КонецОбласти // -- team",
+                "Процедура Записать()", "\tЗавершить();", "КонецПроцедуры", "// -- team",
+                "Процедура Типовая()", "\tЧужойВызов();", "КонецПроцедуры"};
+
+        ChangeBlocks withoutAuto = parse(TEAM, module);
+        assertTrue(withoutAuto.covers(3));
+        assertFalse(withoutAuto.covers(15));
+        assertEquals(List.of("Module.bsl:2 → team.json → changeMarkers[0]: block is not closed, not counted",
+                "Module.bsl:6 → team.json → changeMarkers[0]: block is not closed, not counted"),
+                withoutAuto.getWarnings());
+
+        ChangeBlocks withAuto = parse("{'changeMarkers':{},'unclosedBlocks':{'enabled':true}}", module);
+        List<ChangeBlocks.Block> matched = withAuto.bySource().get("team.json → changeMarkers[0]");
+        assertTrue(matched.stream().anyMatch(block -> !block.isAutomaticallyClosed()
+                && block.getBeginLine() == 1 && block.getEndLine() == 13));
+        List<ChangeBlocks.Block> automatic = matched.stream().filter(ChangeBlocks.Block::isAutomaticallyClosed)
+                .collect(Collectors.toList());
+        assertEquals(List.of(2, 6), automatic.stream().map(ChangeBlocks.Block::getBeginLine).collect(Collectors.toList()));
+        assertEquals(List.of(4, 8), automatic.stream().map(ChangeBlocks.Block::getEndLine).collect(Collectors.toList()));
+        assertTrue(automatic.stream().allMatch(block -> "method".equals(block.getBoundary())));
+        assertFalse(withAuto.covers(15));
+        assertTrue(withAuto.getWarnings().isEmpty());
+    }
+
+    @Test
+    void restoredEnclosingBlocksCloseInNestedOrder() throws Exception {
+        ChangeBlocks blocks = parse(TEAM, "// ++ team", "Процедура ВнешняяДоработка()",
+                "\tПодготовить();", "КонецПроцедуры", "// ++ team",
+                "#Область Первая // ++ team", "Функция ПервыйРасчет() // ++ team", "\tВозврат 1;",
+                "КонецФункции", "#КонецОбласти // -- team",
+                "#Область Вторая // ++ team", "Функция ВторойРасчет() // ++ team", "\tВозврат 2;",
+                "КонецФункции", "#КонецОбласти // -- team", "// -- team",
+                "Процедура Завершение()", "\tЗавершить();", "КонецПроцедуры", "// -- team");
+
+        List<String> enclosing = blocks.bySource().get("team.json → changeMarkers[0]").stream()
+                .filter(block -> block.getBeginLine() < 6)
+                .map(block -> block.getBeginLine() + "–" + block.getEndLine())
+                .collect(Collectors.toList());
+        assertEquals(List.of("5–16", "1–20"), enclosing);
+    }
+
+    @Test
+    void crossingPairIsPreservedInsideAnExplicitlyCoveredParentRegion() throws Exception {
+        ChangeBlocks blocks = parse(TEAM, "#Region Parent // ++ team", "#Region First // ++ team",
+                "// -- team", "// ++ team", "// ++ team", "#EndRegion // -- team", "Gap();",
+                "#Region Second // ++ team", "// -- team", "// -- team", "// ++ team",
+                "#EndRegion // -- team", "#EndRegion // -- team");
+
+        assertTrue(blocks.covers(7));
+        List<ChangeBlocks.Block> matched = blocks.bySource().get("team.json → changeMarkers[0]");
+        assertTrue(matched.stream().anyMatch(block -> block.getBeginLine() == 4 && block.getEndLine() == 10));
+        assertTrue(blocks.getWarnings().isEmpty());
+    }
+
+    @Test
+    void crossingPairIsPreservedInsideARestoredEnclosingBlock() throws Exception {
+        ChangeBlocks blocks = parse("{'changeMarkers':{},'unclosedBlocks':{'enabled':true}}",
+                "// ++ team", "#Область Внешняя // ++ team", "#Область Внутренняя // ++ team",
+                "Функция Расчет() // ++ team", "\tВозврат 1;", "КонецФункции",
+                "#КонецОбласти // -- team", "#КонецОбласти // -- team",
+                "#Область Первая // ++ team", "// -- team", "// ++ team", "// ++ team", "#КонецОбласти // -- team",
+                "Процедура МеждуОбластями()", "\tНашКод();", "КонецПроцедуры",
+                "#Область Вторая // ++ team", "// -- team", "// -- team", "// ++ team", "#КонецОбласти // -- team",
+                "// -- team");
+
+        assertTrue(blocks.covers(15));
+        List<ChangeBlocks.Block> matched = blocks.bySource().get("team.json → changeMarkers[0]");
+        assertTrue(matched.stream().anyMatch(block -> block.getBeginLine() == 1 && block.getEndLine() == 22));
+        assertTrue(matched.stream().anyMatch(block -> block.getBeginLine() == 11 && block.getEndLine() == 19));
+        assertEquals(List.of(4), matched.stream().filter(ChangeBlocks.Block::isAutomaticallyClosed)
+                .map(ChangeBlocks.Block::getBeginLine).collect(Collectors.toList()));
+        assertTrue(blocks.getWarnings().isEmpty());
+    }
+
     private ChangeBlocks parse(String json, String... lines) throws IOException {
         BSLTokenizer tokenizer = new BSLTokenizer(String.join("\n", lines));
         return parseWith(json, tokenizer::getTokens, tokenizer::getAst, lines);
