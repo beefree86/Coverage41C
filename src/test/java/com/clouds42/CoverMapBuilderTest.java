@@ -528,6 +528,28 @@ class CoverMapBuilderTest {
     }
 
     @Test
+    void completedRegionOpeningKeepsInterveningMethodsOutOfCoverage() throws Exception {
+        String module = text("#Region Outer //++", "Procedure Earlier() //++", "EarlierCall();", "EndProcedure",
+                "#EndRegion", "Procedure Between()", "VendorBetween();", "EndProcedure",
+                "#Region Changes //++", "Function Calculation() //++", "Return 1;", "EndFunction", "#EndRegion //--",
+                "Procedure Finish()", "FinishCall();", "EndProcedure", "//--",
+                "Procedure Vendor()", "VendorCall();", "EndProcedure");
+        for (int mode = 0; mode < 3; mode++) {
+            boolean auto = mode == 2;
+            String config = mode == 0 ? EXCLUDED_WITH_MARKERS : "{'exclude':{'objects':['CommonModule.М']},"
+                    + "'changeMarkers':{},'unclosedBlocks':{'enabled':" + auto + "}}";
+            Map<Integer, Integer> expected = auto ? Map.of(3, 0, 4, 0, 11, 0, 12, 0, 15, 0, 16, 0)
+                    : Map.of(11, 0, 12, 0, 15, 0, 16, 0);
+            ExclusionReport report = new ExclusionReport();
+            assertEquals(expected, cover(rules(config), report, COMMON_MODULE, module), config);
+            assertEquals(auto ? List.of() : List.of(
+                    "Module.bsl:1 → team.json → changeMarkers[0]: block is not closed, not counted",
+                    "Module.bsl:2 → team.json → changeMarkers[0]: block is not closed, not counted"),
+                    report.getWarnings());
+        }
+    }
+
+    @Test
     void alreadyClosedCrossRegionPairRetainsItsLegacyCoverageAndDiagnostics() throws Exception {
         String module = text("#Region First //++", "Procedure FirstChange()", "FirstCall();", "EndProcedure //--",
                 "Procedure ExtraFirst() //++", "SecondCall();", "//++", "ThirdCall();", "EndProcedure", "",
@@ -535,13 +557,16 @@ class CoverMapBuilderTest {
                 "#Region Second //++", "Procedure SecondChange()", "FourthCall();", "//--", "InsideCall();",
                 "AnotherInsideCall();", "EndProcedure //--", "Procedure ExtraSecond() //++", "FifthCall();",
                 "EndProcedure", "", "#EndRegion //--");
-        ExclusionReport report = new ExclusionReport();
         Map<Integer, Integer> expected = new TreeMap<>();
         for (int line : List.of(3, 4, 6, 8, 9, 13, 14, 17, 19, 20, 21, 23, 24)) {
             expected.put(line, 0);
         }
-        Map<Integer, Integer> result = cover(rules(EXCLUDED_WITH_MARKERS), report, COMMON_MODULE, module);
-        assertAll(() -> assertEquals(expected, result), () -> assertTrue(report.getWarnings().isEmpty()));
+        for (String config : List.of(EXCLUDED_WITH_MARKERS, "{'exclude':{'objects':['CommonModule.М']},"
+                + "'changeMarkers':{},'unclosedBlocks':{'enabled':true}}")) {
+            ExclusionReport report = new ExclusionReport();
+            Map<Integer, Integer> result = cover(rules(config), report, COMMON_MODULE, module);
+            assertAll(() -> assertEquals(expected, result), () -> assertTrue(report.getWarnings().isEmpty()));
+        }
     }
 
     @Test

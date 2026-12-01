@@ -318,19 +318,19 @@ final class ChangeBlocks {
                                            List<Block> enclosingBlocks) {
             Map<Integer, Block> regionsByLine = indexBoundaries(regions);
             NavigableMap<Integer, CoverageMarkers.BlockRange> methodsByLine = new TreeMap<>();
-            Set<Integer> regionOpenings = new HashSet<>();
+            Map<Integer, Integer> regionEndsByBegin = new HashMap<>();
             if (!unmatchedBegins.isEmpty()) {
                 for (CoverageMarkers.BlockRange scope : scopes) {
                     if (scope.kind.equals("method")) {
                         methodsByLine.put(scope.begin, scope);
                     } else if (scope.kind.equals("region")) {
-                        regionOpenings.add(scope.begin);
+                        regionEndsByBegin.put(scope.begin, scope.end);
                     }
                 }
             }
             Map<Block, NavigableMap<Integer, Comment>> enclosingBeginsByScope = new HashMap<>();
             for (Comment begin : unmatchedBegins) {
-                if ((!begin.inline || regionOpenings.contains(begin.line)) && methodAt(methodsByLine, begin.line) == null) {
+                if ((!begin.inline || regionEndsByBegin.containsKey(begin.line)) && methodAt(methodsByLine, begin.line) == null) {
                     enclosingBeginsByScope.computeIfAbsent(markedScopesByLine.get(begin.line), key -> new TreeMap<>())
                             .put(begin.line, begin);
                 }
@@ -355,7 +355,7 @@ final class ChangeBlocks {
             for (Block region : regionsWithEnclosingEnd) {
                 Block enclosing = reserveEnclosingBlock(region, pairsByLine.get(region.beginLine),
                         pairsByLine.get(region.endLine), comments, markedScopesByLine,
-                        enclosingBeginsByScope, methodsByLine);
+                        enclosingBeginsByScope, methodsByLine, regionEndsByBegin);
                 if (enclosing != null) {
                     enclosingBlocks.add(enclosing);
                     enclosingByRegion.put(region, enclosing);
@@ -364,7 +364,7 @@ final class ChangeBlocks {
             }
             if (!enclosingByRegion.isEmpty()) {
                 reserveOuterBlocks(enclosingByRegion, enclosingBeginsByScope, markedScopesByLine,
-                        methodsByLine, comments, enclosingBlocks);
+                        methodsByLine, regionEndsByBegin, comments, enclosingBlocks);
             }
             if (pending.isEmpty()) {
                 return repairs;
@@ -400,6 +400,7 @@ final class ChangeBlocks {
                                         Map<Block, NavigableMap<Integer, Comment>> enclosingBeginsByScope,
                                         Map<Integer, Block> markedScopesByLine,
                                         NavigableMap<Integer, CoverageMarkers.BlockRange> methods,
+                                        Map<Integer, Integer> regionEndsByBegin,
                                         Map<Integer, Comment> comments, List<Block> enclosingBlocks) {
             // Blocks are still in their original closing order.
             for (Block pair : blocks) {
@@ -423,6 +424,10 @@ final class ChangeBlocks {
                         .min().orElse(0);
                 Map.Entry<Integer, Comment> begin = unmatched.lowerEntry(enclosingStart);
                 if (begin != null) {
+                    Integer regionEnd = regionEndsByBegin.get(begin.getKey());
+                    if (regionEnd != null && pair.endLine > regionEnd) {
+                        continue;
+                    }
                     unmatched.remove(begin.getKey());
                     enclosingBlocks.add(new Block(pair.marker, begin.getValue(), comments.get(pair.endLine)));
                 }
@@ -432,7 +437,8 @@ final class ChangeBlocks {
         private static Block reserveEnclosingBlock(Block region, Block beginPair, Block endPair,
                                                      Map<Integer, Comment> comments, Map<Integer, Block> markedScopesByLine,
                                                      Map<Block, NavigableMap<Integer, Comment>> enclosingBeginsByScope,
-                                                     NavigableMap<Integer, CoverageMarkers.BlockRange> methods) {
+                                                     NavigableMap<Integer, CoverageMarkers.BlockRange> methods,
+                                                     Map<Integer, Integer> regionEndsByBegin) {
             Comment innerBegin = comments.get(endPair.beginLine);
             // A marker on a method declaration can capture the region end and leave the outer start unmatched.
             CoverageMarkers.BlockRange method = methodWithHeaderMarker(innerBegin, methods);
@@ -447,6 +453,10 @@ final class ChangeBlocks {
             NavigableMap<Integer, Comment> unmatched = enclosingBeginsByScope.get(outsideScope);
             Map.Entry<Integer, Comment> begin = unmatched == null ? null : unmatched.lowerEntry(region.beginLine);
             if (begin == null) {
+                return null;
+            }
+            Integer regionEnd = regionEndsByBegin.get(begin.getKey());
+            if (regionEnd != null && beginPair.endLine > regionEnd) {
                 return null;
             }
             // Reserve the exterior pair so a free marker from an earlier method cannot capture its end.
