@@ -31,6 +31,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -643,6 +644,89 @@ class ChangeBlocksTest {
         assertTrue(automatic.stream().allMatch(block -> "method".equals(block.getBoundary())));
         assertFalse(withAuto.covers(15));
         assertTrue(withAuto.getWarnings().isEmpty());
+    }
+
+    @Test
+    void nestedEnclosingBlocksKeepTheirEndsWithAnEarlierMarkedMethod() throws Exception {
+        ChangeBlocks blocks = parse(DEFAULT, "// ++ A", "Procedure Outer()", "OuterCall();", "EndProcedure",
+                "// ++ B", "Procedure Earlier() // ++ M1", "EarlierCall();", "EndProcedure",
+                "#Region Changes // ++ R", "Function Calculation() // ++ M2", "Return 1;", "EndFunction",
+                "#EndRegion // -- R", "// -- B", "Procedure Finish()", "FinishCall();", "EndProcedure",
+                "// -- A", "Procedure Vendor()", "VendorCall();", "EndProcedure");
+
+        assertEquals(List.of("9–13", "5–14", "1–18"),
+                blocks.bySource().get("team.json → changeMarkers[0]").stream()
+                        .map(block -> block.getBeginLine() + "–" + block.getEndLine()).collect(Collectors.toList()));
+        assertEquals(List.of("Module.bsl:6 → team.json → changeMarkers[0]: block is not closed, not counted",
+                "Module.bsl:10 → team.json → changeMarkers[0]: block is not closed, not counted"),
+                blocks.getWarnings());
+    }
+
+    @Test
+    void restoringAnIndependentBlockKeepsEarlierPairsAndCoverage() throws Exception {
+        String[] module = {
+                "//++", "Procedure BeforeEarlier()", "BeforeCall();", "EndProcedure",
+                "Procedure Earlier() //++", "EarlierCall();", "EndProcedure",
+                "#Region First //++", "//++", "#EndRegion //--", "#Region Second //++", "//--",
+                "#EndRegion //--", "//--", "Procedure Untouched()", "GapCall();", "EndProcedure",
+                "//++", "#Region Changes //++", "Function Calculation() //++", "Return 1;", "EndFunction",
+                "#EndRegion //--", "//--"};
+        int prefixEnd = 17;
+        for (String config : List.of(DEFAULT, "{'changeMarkers':{},'unclosedBlocks':{'enabled':true}}")) {
+            ChangeBlocks prefix = parse(config, Arrays.copyOf(module, prefixEnd));
+            ChangeBlocks withTail = parse(config, module);
+            List<String> earlierPairs = withTail.bySource().get("team.json → changeMarkers[0]").stream()
+                    .filter(block -> !block.isAutomaticallyClosed() && block.getEndLine() <= prefixEnd)
+                    .map(block -> block.getBeginLine() + "–" + block.getEndLine()).collect(Collectors.toList());
+
+            assertEquals(List.of("8–10", "11–13", "5–14"), earlierPairs);
+            for (int line = 1; line <= prefixEnd; line++) {
+                assertEquals(prefix.covers(line), withTail.covers(line), "line " + line + " in " + config);
+            }
+        }
+    }
+
+    @Test
+    void enclosingBlockOnARegionOpeningKeepsItsExplicitEnd() throws Exception {
+        for (String opening : List.of("#Region Outer // ++ team", "#Область Внешняя // ++ team")) {
+            String[] module = {
+                    opening, "Procedure Earlier() // ++ team", "EarlierCall();", "EndProcedure",
+                    "#Region Changes // ++ team", "Function Calculation() // ++ team", "Return 1;", "EndFunction",
+                    "#EndRegion // -- team", "Procedure Finish()", "FinishCall();", "EndProcedure", "// -- team",
+                    "Procedure Vendor()", "VendorCall();", "EndProcedure", "#EndRegion"};
+            ChangeBlocks withoutAuto = parse(TEAM, module);
+            assertTrue(withoutAuto.covers(3), opening);
+            assertFalse(withoutAuto.covers(15), opening);
+            assertEquals(List.of("Module.bsl:2 → team.json → changeMarkers[0]: block is not closed, not counted",
+                    "Module.bsl:6 → team.json → changeMarkers[0]: block is not closed, not counted"),
+                    withoutAuto.getWarnings());
+
+            ChangeBlocks withAuto = parse("{'changeMarkers':{},'unclosedBlocks':{'enabled':true}}", module);
+            List<ChangeBlocks.Block> matched = withAuto.bySource().get("team.json → changeMarkers[0]");
+            assertTrue(matched.stream().anyMatch(block -> !block.isAutomaticallyClosed()
+                    && block.getBeginLine() == 1 && block.getEndLine() == 13), opening);
+            assertFalse(withAuto.covers(15), opening);
+            assertTrue(withAuto.getWarnings().isEmpty(), opening);
+            List<ChangeBlocks.Block> automatic = matched.stream().filter(ChangeBlocks.Block::isAutomaticallyClosed)
+                    .collect(Collectors.toList());
+            assertEquals(List.of(2, 6), automatic.stream().map(ChangeBlocks.Block::getBeginLine).collect(Collectors.toList()));
+            assertEquals(List.of(4, 8), automatic.stream().map(ChangeBlocks.Block::getEndLine).collect(Collectors.toList()));
+        }
+    }
+
+    @Test
+    void detachedMarkersInNestedNeighboringRegionsDoNotCreateANewCrossingPair() throws Exception {
+        String[] module = {
+                "#Region First //++", "//--", "//++", "#Region FirstInner //++", "#Region FirstNested //++",
+                "//--", "#EndRegion //--", "#EndRegion //--", "//++", "#EndRegion //--", "Vendor();",
+                "#Region Second //++", "//--", "#Region SecondInner //++", "#Region SecondNested //++",
+                "//++", "#EndRegion //--", "#EndRegion //--", "//--", "//++", "#EndRegion //--"};
+        for (String config : List.of(DEFAULT, "{'changeMarkers':{},'unclosedBlocks':{'enabled':true}}")) {
+            ChangeBlocks blocks = parse(config, module);
+            assertFalse(blocks.covers(11), config);
+            assertTrue(blocks.covers(5), config);
+            assertTrue(blocks.covers(15), config);
+        }
     }
 
     @Test
